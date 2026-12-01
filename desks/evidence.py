@@ -1,7 +1,7 @@
 from dataclasses import dataclass
 
 from desks.journal import DeskOperation, find_operation, require_seat, seat_operations
-from floor.history import round_actions
+from floor.history import billing_intervals, round_actions
 from rounds.lineup import get_turn
 from rounds.rules import BusinessError, require_integer
 from timing.clock import sealed_through
@@ -75,10 +75,17 @@ def hand_back_facts(db, session_id, turn_id, seat, beat):
     actions = round_actions(db, session_id, turn_id)
     if not actions or beat <= actions[0].beat:
         raise BusinessError('outside_turn', 'evidence requires a beat after opening')
-    if actions[-1].kind == 'cut' and beat > actions[-1].beat:
-        raise BusinessError('outside_turn', 'evidence beat is after actual cutoff')
     if beat > sealed_through(db, session_id):
         raise BusinessError('unsealed_beat', 'the seat can still accept operations for this beat')
+    # Named facts may only cover sealed beats inside this turn's actual
+    # mic-holding billing segments; gap beats and the adjacent turn's beats
+    # are never attributable to this turn.
+    intervals = billing_intervals(
+        [(action.kind, action.beat) for action in actions],
+        open_through=sealed_through(db, session_id),
+    )
+    if not any(first <= beat <= last for first, last in intervals):
+        raise BusinessError('outside_turn', 'evidence beat is outside this turn mic segments')
 
     existing = _find_fact(db, session_id, turn_id, seat, beat)
     if existing is not None:

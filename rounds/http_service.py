@@ -1,5 +1,6 @@
 import argparse
 import json
+import os
 import sqlite3
 from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -11,11 +12,16 @@ from desks.journal import create_desk_schema
 from desks.pause import accept_pause
 from desks.receipts import restore_operation_receipt
 from desks.resume import accept_resume
-from floor.history import create_floor_schema, round_actions
+from floor.history import create_floor_schema, migrate_legacy_mic_actions, round_actions
 from floor.receipts import floor_event
 from records.lookup import round_report
 from records.round_report import create_report_schema
 from records.session import close_session, create_book_schema
+from rounds.interruption import (
+    create_interruption_schema,
+    interrupt_round,
+    resume_interrupted,
+)
 from rounds.lineup import get_turn
 from rounds.opening import create_opening_schema, open_round
 from rounds.registration import create_session_schema, read_session, register_session
@@ -33,10 +39,12 @@ def _connection(database):
 
 
 def initialize_database(database):
+    migrate_legacy_mic_actions(database)
     with closing(_connection(database)) as db, db:
         db.execute('BEGIN IMMEDIATE')
         for create in (
             create_session_schema, create_clock_schema, create_floor_schema,
+            create_interruption_schema,
             create_opening_schema, create_desk_schema, create_evidence_schema,
             create_coverage_schema, create_timing_schema, create_report_schema, create_book_schema,
         ):
@@ -72,9 +80,13 @@ def _history(db, session_id, turn_id):
 
 _ROUND = {'session_id', 'turn_id'}
 _FACT = _ROUND | {'seat', 'beat'}
+_INTERRUPT = _ROUND | {'next_turn_id', 'request_id'}
+_RESUME_INTERRUPT = _ROUND | {'request_id'}
 _POST = {
     '/register_session': ({'session_id', 'turns'}, register_session),
     '/open_round': (_ROUND | {'request_id'}, open_round),
+    '/interrupt_round': (_INTERRUPT, interrupt_round),
+    '/resume_interrupted': (_RESUME_INTERRUPT, resume_interrupted),
     '/clock': ({'session_id', 'beat', 'seal'}, _set_clock),
     '/pause_action': (_ROUND | {'seat', 'action', 'operation_id'}, _pause_action),
     '/hand_back_facts': (_FACT, _hand_back),
@@ -88,7 +100,7 @@ _GET = {
     '/floor_history': (_ROUND, _history),
     '/round_report': (_ROUND, round_report),
 }
-_TEXT = _ROUND | {'request_id', 'seat', 'action', 'operation_id', 'action_id'}
+_TEXT = _ROUND | {'request_id', 'next_turn_id', 'seat', 'action', 'operation_id', 'action_id'}
 
 
 def _query_fields(query):
@@ -175,7 +187,10 @@ class _Handler(BaseHTTPRequestHandler):
             with closing(_connection(self.server.database)) as db:
                 result = dispatch(db, self.command, self.path, body)
         except BusinessError as error:
-            self._reply(error.status, {'error': {'code': error.code, 'message': str(error)}})
+            payload = {'error': {'code': error.code, 'message': str(error)}}
+            if error.extra:
+                payload.update(error.extra)
+            self._reply(error.status, payload)
             return
         self._reply(200, result)
 
@@ -199,7 +214,11 @@ def main(argv=None):
     parser.add_argument('--db', type=Path, required=True)
     parser.add_argument('--port', type=int, default=8765)
     parser.add_argument('--session-file', type=Path)
+    parser.add_argument('--resume-policy', choices=('guaranteed', 'exact'),
+                        help='unified resume threshold; defaults to POINTWISE_RESUME_POLICY or guaranteed')
     args = parser.parse_args(argv)
+    if args.resume_policy is not None:
+        os.environ['POINTWISE_RESUME_POLICY'] = args.resume_policy
     if not 0 <= args.port <= 65535:
         parser.error('port must be between 0 and 65535')
     try:

@@ -1,22 +1,6 @@
 import json
-from dataclasses import asdict, dataclass
 
 from records.provenance import resolve_provenance
-
-
-@dataclass(frozen=True)
-class RoundReport:
-    session_id: str
-    turn_id: str
-    speaker: str
-    position: int
-    quota: int
-    business_end_beat: int
-    actual_cut_beat: int
-    opening: dict
-    cutoff: dict
-    timing: dict
-    status: str = 'final'
 
 
 def create_report_schema(db):
@@ -52,9 +36,25 @@ def freeze_round_report(db, session_id, rule):
     provenance = resolve_provenance(db, session_id, rule.turn_id)
     if provenance is None:
         return None
-    report = asdict(RoundReport(
-        session_id, rule.turn_id, rule.speaker, rule.position, rule.quota, **provenance,
-    ))
+    report = {
+        'session_id': session_id,
+        'turn_id': rule.turn_id,
+        'speaker': rule.speaker,
+        'position': rule.position,
+        'quota': rule.quota,
+        'business_end_beat': provenance['business_end_beat'],
+        'actual_cut_beat': provenance['actual_cut_beat'],
+        'opening': provenance['opening'],
+        'cutoff': provenance['cutoff'],
+        'timing': provenance['timing'],
+        'status': 'final',
+    }
+    if provenance['interleaved']:
+        # Fixed reports of the two interleaved rounds retain the holding
+        # intervals, the original action receipts and the last real leave.
+        report['actual_leave_beat'] = provenance['actual_leave_beat']
+        report['mic_segments'] = provenance['mic_segments']
+        report['actions'] = provenance['actions']
     db.execute('''
         INSERT INTO round_reports (session_id, turn_id, payload) VALUES (?, ?, ?)
     ''', (session_id, rule.turn_id, json.dumps(report, ensure_ascii=False, separators=(',', ':'))))
