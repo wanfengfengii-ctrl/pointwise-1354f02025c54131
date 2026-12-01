@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "kind": "api",
+  "setup": [],
+  "start": ["python3", "-B", "-m", "examples.interruption_flow", "serve", "${POINTWISE_HOST}", "${POINTWISE_PORT}"],
+  "readiness_path": "/round_report?session_id=YQ01&turn_id=R1",
+  "verify": ["python3", "-B", "check_project.py"],
+  "demo": ["python3", "-B", "-m", "tests.scenario_fixture", "examples/session.json"]
+}
